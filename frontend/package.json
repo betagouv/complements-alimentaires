@@ -19,7 +19,7 @@
     "pinia": "^4.1.0",
     "vue": "^3.5.46",
     "vue-matomo": "^4.2.0",
-    "vue-router": "^5.5.1"
+    "vue-router": "^5.6.0"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.3.5",
