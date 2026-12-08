@@ -1,5 +1,5 @@
 <template>
-  <div class="bg-blue-france-925 py-8">
+  <div class="bg-blue-france-925 py-8 mb-0">
     <!-- Search -->
     <div class="fr-container">
       <ElementAutocomplete
