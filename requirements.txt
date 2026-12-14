@@ -79,7 +79,7 @@ pluggy==1.7.0
 prompt_toolkit==3.0.52
 psycopg2==2.9.13
 pycairo==1.29.0
-pycodestyle==2.14.0
+pycodestyle==2.15.0
 pycparser==3.11
 Pygments==2.21.0
 pyHanko==0.38.0
