@@ -222,6 +222,28 @@ def _numbers(text: str) -> set[float]:
     return {float(n.replace(",", ".")) for n in NUMBER.findall(text or "")}
 
 
+# The API refuses a request holding more than 8 images: the whole verification was then lost
+# (real case: 16 turns of zooms). Only the most recent images are kept in the conversation.
+MAX_IMAGES = 8
+
+
+def _cap_images(messages: list[dict], limit: int) -> None:
+    """Replace all but the `limit` most recent images of the conversation by a short text (in place)."""
+    kept = 0
+    for m in reversed(messages):
+        if not isinstance(m.get("content"), list):
+            continue
+        parts = []
+        for part in reversed(m["content"]):
+            if part.get("type") == "image_url":
+                if kept < limit:
+                    kept += 1
+                else:
+                    part = {"type": "text", "text": "[image plus ancienne retirée : rappelle voir_page si besoin]"}
+            parts.append(part)
+        m["content"] = list(reversed(parts))
+
+
 def _frame(v) -> tuple[float, float, float, float] | None:
     """A valid zoom frame [x0, y0, x1, y1] (fractions of the page), or None."""
     try:
@@ -389,7 +411,10 @@ class VerificationAgent:
         - absence finding: the agent must have looked at the label image (`voir_page`);
         - presence finding: its quote must exist in the label text AND name the element at stake.
         """
-        if f.code.startswith(self.ZOOM_CODES) and not zoomed:
+        # "No French" is also proven when the rotated pages were re-read in high resolution before the
+        # rule fired (label.extra_text): a German-only label needs no zoom (real case).
+        no_french_checked = f.code.startswith("R-DOC-NO-FRENCH") and looked and bool(label.extra_text.strip())
+        if f.code.startswith(self.ZOOM_CODES) and not zoomed and not no_french_checked:
             # "illegible" / "no French" from a whole-page view: the small print was never really looked at
             # (real cases: a printer's proof with a full French section, a French block printed upside down)
             return False, "illegibility / no French confirmed without zooming on the label"
@@ -474,6 +499,7 @@ class VerificationAgent:
             # On the last turn, only `rendre_verdict` is offered and a tool call is forced.
             last = turn == self.settings.agent_max_turns - 1
             tools = [TOOLS[-1]] if last else TOOLS
+            _cap_images(messages, MAX_IMAGES)
             msg = await self.client.chat_tools(
                 "agent",
                 self.settings.model_agent,

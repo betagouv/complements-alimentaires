@@ -177,3 +177,33 @@ def test_source_of_declared_nutrient_is_not_a_new_ingredient():
 
     assert names_declared_substance("Magnésium marin : 546 mg (316,7 mg de Magnésium)", ["magnesium"])
     assert not names_declared_substance("Extrait de kombucha", ["magnesium", "zinc"])
+
+
+def test_agent_conversation_keeps_at_most_eight_images():
+    # real case: 16 turns of zooms -> "Total number of images exceeds the maximum allowed of 8"
+    from ai_v2.agent import _cap_images
+
+    img = {"type": "image_url", "image_url": "data:x"}
+    msgs = [{"role": "user", "content": [{"type": "text", "text": "Image(s) :"}, img, img, img]} for _ in range(5)]
+    _cap_images(msgs, 8)
+    n = sum(1 for m in msgs for p in m["content"] if p["type"] == "image_url")
+    assert n == 8
+    assert all(p["type"] == "image_url" for p in msgs[-1]["content"][1:])  # the latest images are kept
+
+
+def test_no_french_confirmed_without_zoom_when_rotated_text_was_read():
+    from ai_v2.agent import VerificationAgent
+    from ai_v2.extract import MergedLabel
+    from ai_v2.schemas import Finding, FraudType, Severity
+
+    from .factories import refdata
+
+    agent = object.__new__(VerificationAgent)
+    agent.ref = refdata()
+    f = Finding(
+        id="F1", code="R-DOC-NO-FRENCH", severity=Severity.BLOCKING, fraud_type=FraudType.label_noncompliance,
+        confidence=0.85, title="t", detail="d",
+    )
+    rotated = MergedLabel(files=[], extra_text="Nahrungsergänzungsmittel mit Zink")
+    assert agent._confirmation_supported(f, None, rotated, looked=True, zoomed=False)[0]
+    assert not agent._confirmation_supported(f, None, MergedLabel(files=[]), looked=True, zoomed=False)[0]
