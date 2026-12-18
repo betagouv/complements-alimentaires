@@ -105,7 +105,7 @@ class Settings:
     budget_usd: float = 30.0
 
     # --- Verification agent ---
-    agent_max_turns: int = 10
+    agent_max_turns: int = 16  # zooming before confirming takes turns
     agent_enabled: bool = True
 
     # --- Decision policy (see decision.is_blocking) ---
@@ -118,7 +118,7 @@ class Settings:
     #   doses + warnings: precision 93 %, recall 51 %  <- default ("be sure before blocking")
     #   + mentions (art. 12-I quantities, drops -> ml...): precision 84 %, recall 73 %. That one is a
     #     BUSINESS decision: instructors have historically tolerated these issues (bud macerates especially).
-    confirmed_major_codes: tuple[str, ...] = ("R-WARN-", "R-DOSE-HIGHER", "R-DJR-HIGHER")
+    confirmed_major_codes: tuple[str, ...] = ("R-WARN-MISSING", "R-DOSE-HIGHER", "R-DJR-HIGHER")
     confirmed_major_confidence: float = 0.9
 
     @property

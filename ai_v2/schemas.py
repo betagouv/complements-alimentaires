@@ -266,8 +266,10 @@ class AgentVerdict(BaseModel):
     finding_id: str
     verdict: str = Field(description="confirmed | refuted | uncertain")
     confidence: float
-    quote: str | None
-    page: int | None
+    # Optional: the tool spec does not require them, and an absence verdict has nothing to quote.
+    # When they were required, such verdicts failed validation and were silently dropped.
+    quote: str | None = None
+    page: int | None = None
     explanation: str
 
 

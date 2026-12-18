@@ -17,6 +17,7 @@ import asyncio
 import json
 import sys
 import time
+from pathlib import Path
 
 from .config import Settings
 from .db import run_db
@@ -76,7 +77,7 @@ async def cmd_run(args) -> None:
 
     s = _settings(args)
     # A bare file name is looked up in <data_dir>/gold/.
-    gold_path = s.data_dir / "gold" / args.gold if "/" not in args.gold and "\\" not in args.gold else args.gold
+    gold_path = Path(s.data_dir / "gold" / args.gold if "/" not in args.gold and "\\" not in args.gold else args.gold)
     gold = load_gold(gold_path)
     if args.splits:
         gold = [g for g in gold if g.split in args.splits.split(",")]

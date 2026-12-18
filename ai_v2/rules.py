@@ -77,6 +77,26 @@ def is_generic(row) -> bool:
     return bool(GENERIC.search(normalise(row.name))) or bool(GENERIC.search(normalise(row.raw)))
 
 
+# Technological ingredients (additives, capsule shell, coating): a missing one is a minor
+# omission, never the sign of another product's label.
+TECHNOLOGICAL = re.compile(
+    r"\b(gelules?|capsules?|enveloppe|enrobage|agents?|antiagglomerants?|anti agglomerants?|emulsifiants?|"
+    r"epaississants?|stabilisants?|conservateurs?|colorants?|edulcorants?|correcteurs? d acidite|"
+    r"acidifiants?|antioxydants?|gelifiants?|aromes?|support|charge)\b"
+)
+
+
+def is_technological(ref, row) -> bool:
+    """Additive / excipient / capsule shell / flavouring, as opposed to a substantive ingredient."""
+    el = ref.get(row.resolution.uid) if row.resolution.uid else None
+    ing = getattr(row, "ingredient", None)
+    if ing is not None and (getattr(ing, "e_number", None) or getattr(ing, "functional_class", None)):
+        return True
+    if el is not None and re.match(r"^E ?\d{3}", el.name):
+        return True
+    return bool(TECHNOLOGICAL.search(normalise(row.raw)))
+
+
 def row_is_active(ref, row) -> bool:
     """Active if the reference data AND the label reading agree (rice flour labelled as a "bulking
     agent" stays an excipient even though plants are "active" in the reference data)."""
@@ -252,7 +272,12 @@ def rule_completeness(ctx: Context) -> None:
             r.grounded,
             [r.resolution.uid] if r.resolution.uid else [],
         )
-    n, k = len(ing), len(unmatched)
+    # The "another product's label" signal is computed on substantive ingredients only: a label
+    # whose undeclared ingredients are all additives / excipients is an incomplete declaration
+    # (real false positive: 4 undeclared excipients next to 3 matched actives).
+    substantive = [r for r in ing if row_is_active(ref, r) or not is_technological(ref, r)]
+    unmatched = [r for r in substantive if r.matched_declared is None]
+    n, k = len(substantive), len(unmatched)
     grounded_share = sum(1 for r in unmatched if r.grounded) / max(k, 1)
     if k >= 4 and k / n >= 0.5:
         ctx.add(
@@ -279,9 +304,28 @@ def rule_completeness(ctx: Context) -> None:
 
 
 # =============================================================================== R-DOSE
+PER_DAY = re.compile(r"\b(par jour|jour|quotidien(ne)?(ment)?|journaliere|per day|daily|a day)\b")
+NOT_PER_DAY = re.compile(r"\b(semaines?|hebdomadaires?|mois|mensuel(le)?|week|weekly|month)\b")
+
+
+def label_units_per_day_max(ctx: Context) -> float | None:
+    """Max units per DAY on the label. The extraction model's value is distrusted when the dosage
+    mixes periods: "1 à 2 gélules par semaine ; en cure 1 gélule par jour" means 1 per day, not 2."""
+    value = ctx.label.first(lambda e: e.daily_dose.units_per_day_max)
+    text = ctx.label.first(lambda e: e.daily_dose.text) or ""
+    if not value or not NOT_PER_DAY.search(normalise(text)):
+        return value
+    per_day = []
+    for clause in re.split(r"[.;\n]|\bet\b|,(?=\s*en\b)", text):
+        n = normalise(clause)
+        if PER_DAY.search(n) and not NOT_PER_DAY.search(re.sub(r"pendant \d+ (semaines?|mois)", "", n)):
+            per_day += [float(x.replace(",", ".")) for x in re.findall(r"\d+(?:[.,]\d+)?", clause.split("pendant")[0])]
+    return max(per_day) if per_day else None
+
+
 def _units_per_day(ctx: Context) -> tuple[float | None, str]:
     """Max units per day, from the label first, else from the declared daily dose. Returns (value, source)."""
-    dd = ctx.label.first(lambda e: e.daily_dose.units_per_day_max)
+    dd = label_units_per_day_max(ctx)
     if dd:
         return float(dd), "étiquette"
     m = re.search(r"(\d+(?:[.,]\d+)?)", ctx.decl.daily_recommended_dose or "")
@@ -321,6 +365,32 @@ def nrv_consistent(name: str, value: float | None, unit: str | None, nrv_percent
     return None
 
 
+# A sub-row of the composition table: "dont magnésium 90 mg", "of which...", "soit ...".
+SUB_ROW = re.compile(r"^(dont|of which|davon|di cui|de los cuales|including)\b")
+# "soit 100 % des VNR", "= 40 % VNR": a %NRV, not a plant equivalent (EQUIVALENCE would skip the row)
+NRV_CLAUSE = re.compile(r"\b(soit|eq|equivalent a)?\s*\d+(\s\d+)?\s*(des\s+)?(vnr|ar|ajr|nrv|ri)\d?\b")
+
+
+UNIT_WORDS = (
+    r"(gelules?|capsules?|comprimes?|sachets?|doses?|dosettes?|sticks?|ampoules?|tablets?|cachets?|"
+    r"bouchons?|cuilleres?|gommes?|gummies|pastilles?|softgels?|caps|tabs|kapseln|tabletten|capsulas)"
+)
+UNITS_IN_BASIS = re.compile(r"(?:^|\b(?:pour|par|per|por|pro|for|voor)\s+)(\d+)\s+" + UNIT_WORDS + r"\b")
+
+
+def units_in_basis(basis_txt: str) -> float | None:
+    """Number of units a composition column refers to: "pour 2 gélules", "Composition par 4 capsules",
+    "2 gélules" (at the start). Real cases: "par 4 capsules" and "Ingrédients 2 gélules" were read as
+    per capsule, and the daily quantity multiplied by 4 and by 2."""
+    m = UNITS_IN_BASIS.search(normalise(basis_txt))
+    return float(m.group(1)) if m else None
+
+
+def _strip_nrv(raw: str) -> str:
+    """Normalised row text without its %NRV clause."""
+    return NRV_CLAUSE.sub(" ", normalise(raw))
+
+
 def label_quantities(ctx: Context) -> list[dict]:
     """Daily quantities read on the label, resolved and converted into the element's unit.
 
@@ -330,12 +400,18 @@ def label_quantities(ctx: Context) -> list[dict]:
     ref = ctx.ref
     upd, upd_src = _units_per_day(ctx)
     out = []
-    for r in ctx.composition_rows:
+    comp_rows = ctx.composition_rows
+    for idx, r in enumerate(comp_rows):
         row = r.row
         el = ref.get(r.resolution.uid)
         if el is None or row.value is None or r.resolution.confidence < RESOLUTION_MIN_CONF:
             continue
-        if EQUIVALENCE.search(normalise(row.raw)) or EQUIVALENCE.search(normalise(row.basis_text)):
+        # A row followed by "dont ..." is the mass of a compound or complex, not of the nutrient
+        # (real case: "Quatrefolic® 800 µg" / "dont acide folique 400 µg" read as 800 µg of vitamin B9).
+        nxt = comp_rows[idx + 1] if idx + 1 < len(comp_rows) else None
+        if nxt is not None and nxt.file_index == r.file_index and SUB_ROW.match(normalise(nxt.raw)):
+            continue
+        if EQUIVALENCE.search(_strip_nrv(row.raw)) or EQUIVALENCE.search(normalise(row.basis_text)):
             continue
         basis_txt = normalise(row.basis_text)
         certainty = 1.0
@@ -344,8 +420,7 @@ def label_quantities(ctx: Context) -> list[dict]:
         elif row.basis == Basis.per_unit:
             if upd is None:
                 continue
-            m = re.search(r"pour (\d+)", basis_txt)  # "pour 2 gélules"
-            per = float(m.group(1)) if m else 1.0
+            per = units_in_basis(basis_txt) or 1.0
             q = row.value * upd / per
             certainty = 0.85 if upd_src == "étiquette" else 0.7
         elif row.basis == Basis.per_serving:
@@ -373,6 +448,16 @@ def label_quantities(ctx: Context) -> list[dict]:
             }
         )
     return out
+
+
+def unit_slip(ratio: float) -> bool:
+    """Is `ratio` (label / declared) a power of 1000 (10^3, 10^6, 10^9), within 2 %?"""
+    import math
+
+    if ratio < 500:
+        return False
+    k = round(math.log10(ratio) / 3)
+    return k >= 1 and abs(ratio / 10 ** (3 * k) - 1) <= 0.02
 
 
 def rule_doses(ctx: Context) -> None:
@@ -420,6 +505,22 @@ def rule_doses(ctx: Context) -> None:
                 continue
         if declared_conv is not None and declared_conv > 0:
             ratio = q["quantity"] / declared_conv
+            if unit_slip(ratio):
+                # 26 g on the label, "26" declared in mg; "15 milliards UFC", "15" declared in UFC: a unit
+                # slip when declaring, not a hidden dose (the max dose case is handled above).
+                ctx.add(
+                    "R-DOSE-UNIT-SLIP",
+                    Severity.MINOR,
+                    FraudType.label_noncompliance,
+                    conf_base * 0.8,
+                    f"Probable erreur d'unité dans la déclaration : {el.name}",
+                    f"L'étiquette indique {q['quantity']:g} {q['unit']} par jour, la déclaration {declared_conv:g} "
+                    f"{q['unit']} (×{ratio:g}) : la quantité déclarée semble saisie dans une autre unité.",
+                    ev,
+                    q["row"].grounded,
+                    [el.uid],
+                )
+                continue
             if ratio > 1 + DOSE_TOLERANCE:
                 near_max = mx is not None and q["quantity"] >= 0.9 * mx
                 ctx.add(
@@ -450,6 +551,14 @@ def rule_doses(ctx: Context) -> None:
 
 
 # =============================================================================== R-ART
+def names_declared_substance(raw: str, declared_substances: list[str]) -> bool:
+    """Does a label row name one of the declared nutrients? Real case: "Magnésium marin : 546 mg
+    (316,7 mg de Magnésium)" with magnesium declared at 316.7 mg was taken for a new ingredient
+    (ART_16), and the article bypass was confirmed."""
+    text = normalise(raw)
+    return any(n and re.search(rf"\b{re.escape(n)}\b", text) for n in declared_substances)
+
+
 def rule_counterfactual_article(ctx: Context) -> None:
     """Recompute the article with what the label really contains (undeclared elements and label
     quantities added to the declared composition). If the label leads out of article 15 while the
@@ -462,6 +571,11 @@ def rule_counterfactual_article(ctx: Context) -> None:
     declared_res = compute_article(base, ref)
     declared_article = decl.article or declared_res.article
     ctx.facts["declared_article"] = declared_article
+    # Names of the declared nutrients: an unknown label row that names one ("Magnésium marin") is a
+    # source of that nutrient, not a new ingredient.
+    declared_substances = [
+        normalise(el.name.split("(")[0]) for s in base.computed_substances if (el := ref.get(s.uid))
+    ]
     # What the label adds to the declared composition: (kind, object, label row) triples.
     additions: list[tuple[str, object, LabelRow]] = []
     for r in ctx.ingredient_rows:
@@ -484,10 +598,15 @@ def rule_counterfactual_article(ctx: Context) -> None:
             and r.grounded
             and not is_generic(r)
             and not r.ingredient.from_premix
+            and not names_declared_substance(r.raw, declared_substances)
         ):
             additions.append(("item", CompItem(kind="ingredient", uid=None, new=True, source="label"), r))
     for q in ctx.facts.get("_label_quantities", []):
         el = ref.get(q["uid"])
+        # Same guard as rule_doses: a reading inconsistent with its %NRV cannot change the article
+        # (real case: "vitamine B6 : 1,4 mg = 100 % VNR" read as 14 mg -> ART_18).
+        if q["certainty"] < 0.5:
+            continue
         if el.kind == "substance":
             additions.append(("subst", CompSubstance(uid=el.uid, quantity=q["quantity"], source="label"), q["row"]))
 
@@ -705,7 +824,12 @@ def rule_mentions(ctx: Context) -> None:
 # =============================================================================== R-DOC
 # Only unambiguous signals: not the OCR's markdown image links ("[img-0.jpeg]"), nor "Lot : XXX",
 # which is a placeholder for a value printed at packing time.
-PLACEHOLDER = re.compile(r"lorem ipsum|nom du produit|a completer|texte a venir|placeholder|votre texte ici", re.I)
+PLACEHOLDER = re.compile(
+    r"lorem ipsum|nom du produit|texte a venir|placeholder|votre texte ici|"
+    # "à compléter", but not the regulatory "destinés à compléter l'alimentation" (real false positive)
+    r"a completer\b(?!\s+(l|votre|vos|son|une|la|le|leur)?\s*(alimentation|regime|apports?|alimentaire))",
+    re.I,
+)
 
 
 def rule_document(ctx: Context) -> None:
@@ -832,7 +956,7 @@ def _max_number(text: str) -> float | None:
 def rule_daily_dose(ctx: Context) -> None:
     """The label's daily dose (max units per day) must not exceed the declared one: if it does,
     every declared per-day quantity is under-estimated."""
-    label_upd = ctx.label.first(lambda e: e.daily_dose.units_per_day_max)
+    label_upd = label_units_per_day_max(ctx)
     label_text = ctx.label.first(lambda e: e.daily_dose.text)
     declared = _max_number(ctx.decl.daily_recommended_dose)
     if not label_upd or not declared or not label_text:

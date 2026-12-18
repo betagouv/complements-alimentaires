@@ -67,11 +67,15 @@ def test_agent_confirmation_must_be_supported():
         detail="d",
         refs=["substance:10"],
     )  # zinc
-    assert agent._confirmation_supported(f, "Zinc 10 mg", label, looked=True)[0]
-    assert not agent._confirmation_supported(f, "Magnésium / Magnesium 56.26 mg", label, looked=True)[
+    assert agent._confirmation_supported(f, "Zinc 10 mg", label, looked=True, zoomed=True)[0]
+    # a quantity confirmed from a whole-page view (no zoom) is not supported
+    assert not agent._confirmation_supported(f, "Zinc 10 mg", label, looked=True, zoomed=False)[0]
+    assert not agent._confirmation_supported(
+        f, "Magnésium / Magnesium 56.26 mg", label, looked=True, zoomed=True
+    )[0]  # another element
+    assert not agent._confirmation_supported(f, "Zinc 25 mg par gélule", label, looked=True, zoomed=True)[
         0
-    ]  # another element
-    assert not agent._confirmation_supported(f, "Zinc 25 mg par gélule", label, looked=True)[0]  # made-up quote
+    ]  # made-up quote
     m = Finding(
         id="F2",
         code="R-MEN-warning_children",

@@ -14,6 +14,7 @@ import base64
 import hashlib
 import io
 import json
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -23,6 +24,11 @@ from PIL import Image
 from .config import Settings
 
 Image.MAX_IMAGE_PIXELS = 120_000_000  # guard against decompression bombs
+
+# PDFium is not thread-safe, and pages are rendered in worker threads (asyncio.to_thread):
+# every pypdfium2 call goes through this lock. Without it, concurrent renders fail at random
+# with "Failed to load page" (16 of 94 declarations in one run).
+PDFIUM_LOCK = threading.Lock()
 
 
 class DocumentError(RuntimeError):
@@ -55,8 +61,17 @@ class LabelDocument:
         """Page `i` as a JPEG data URL for the vision model, optionally rotated and cropped.
 
         `crop` is (x0, y0, x1, y1) in fractions of the page (used by the agent to zoom on a zone).
+        A crop is taken from a HIGH-resolution render of the source (PDF or original image), not from
+        the stored page PNG: otherwise zooming adds no detail. Real case: a 300 mm wrap-around label
+        whose composition table, white on orange, was unreadable at 2000 px; the agent "confirmed"
+        an OCR misreading (0,3 g instead of 0,1 g).
         """
-        img = Image.open(self.pages[i].png_path)
+        if crop:
+            x0, y0, x1, y1 = crop
+            share = max(x1 - x0, y1 - y0, 0.05)
+            img = self.hires_page(i, long_side=min(8000, int(max_side / share)))
+        else:
+            img = Image.open(self.pages[i].png_path)
         if rotation:
             img = img.rotate(-rotation, expand=True)  # clockwise, in degrees
         if crop:
@@ -72,24 +87,17 @@ class LabelDocument:
     def text_layer(self) -> str:
         return "\n".join(p.text_layer for p in self.pages)
 
-    def ocr_tiles(self, i: int, grid: int = 2, long_side: int = 4000, overlap: float = 0.08) -> list[str]:
+    def ocr_tiles(
+        self, i: int, grid: int = 2, long_side: int = 4000, overlap: float = 0.08, rotation: int = 0
+    ) -> list[str]:
         """Page `i` in HIGH resolution, cut into grid x grid overlapping tiles, for small-print OCR.
 
         Needed when the label is an image embedded in a PDF: "document" OCR then returns the image
         without reading the text inside it. Tiles are returned as JPEG data URLs.
         """
-        if self.kind == "pdf":
-            import pypdfium2 as pdfium
-
-            pdf = pdfium.PdfDocument(str(self.path))
-            page = pdf[i]
-            w_pt, h_pt = page.get_size()
-            img = page.render(scale=long_side / max(w_pt, h_pt, 1)).to_pil().convert("RGB")
-            pdf.close()
-        else:
-            img = Image.open(self.path).convert("RGB")
-            if max(img.size) > long_side:
-                img.thumbnail((long_side, long_side))
+        img = self.hires_page(i, long_side)
+        if rotation:
+            img = img.rotate(-rotation, expand=True)  # clockwise, in degrees
         W, H = img.size
         out = []
         for gx in range(grid):
@@ -104,6 +112,26 @@ class LabelDocument:
                 tile.save(buf, format="JPEG", quality=90)
                 out.append("data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode())
         return out
+
+    def hires_page(self, i: int, long_side: int = 4000) -> Image.Image:
+        """Page `i` rendered with `long_side` pixels on its longest side (PDF), or the original
+        image downscaled to at most `long_side` (never upscaled)."""
+        if self.kind == "pdf":
+            import pypdfium2 as pdfium
+
+            with PDFIUM_LOCK:
+                pdf = pdfium.PdfDocument(str(self.path))
+                try:
+                    page = pdf[i]
+                    w_pt, h_pt = page.get_size()
+                    img = page.render(scale=long_side / max(w_pt, h_pt, 1)).to_pil().convert("RGB")
+                finally:
+                    pdf.close()
+        else:
+            img = Image.open(self.path).convert("RGB")
+            if max(img.size) > long_side:
+                img.thumbnail((long_side, long_side))
+        return img
 
 
 def _sniff(data: bytes) -> str:
@@ -216,14 +244,20 @@ class DocumentStore:
                         texts.append("")
             except Exception:  # noqa: BLE001
                 texts = []
-            pdf = pdfium.PdfDocument(str(path))
-            n_total = len(pdf)
-            for i in range(min(n_total, s.max_pages_per_file)):
-                page = pdf[i]
-                w_pt, h_pt = page.get_size()
-                # render_dpi, but never more than max_image_side pixels on the longest side
-                scale = min(s.render_dpi / 72, s.max_image_side / max(w_pt, h_pt, 1))
-                img = page.render(scale=max(scale, 0.5)).to_pil().convert("RGB")
+            rendered = []
+            with PDFIUM_LOCK:
+                pdf = pdfium.PdfDocument(str(path))
+                try:
+                    n_total = len(pdf)
+                    for i in range(min(n_total, s.max_pages_per_file)):
+                        page = pdf[i]
+                        w_pt, h_pt = page.get_size()
+                        # render_dpi, but never more than max_image_side pixels on the longest side
+                        scale = min(s.render_dpi / 72, s.max_image_side / max(w_pt, h_pt, 1))
+                        rendered.append(page.render(scale=max(scale, 0.5)).to_pil().convert("RGB"))
+                finally:
+                    pdf.close()
+            for i, img in enumerate(rendered):
                 f = f"p{i}.png"
                 img.save(out_dir / f, optimize=True)
                 pages.append(
@@ -236,7 +270,6 @@ class DocumentStore:
                         dhash=dhash(img),
                     )
                 )
-            pdf.close()
         else:
             img = Image.open(path)
             img = img.convert("RGB")

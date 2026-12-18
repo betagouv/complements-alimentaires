@@ -23,7 +23,7 @@ from .metrics import _prf
 # Families of finding codes that a policy can make blocking (when confirmed by the agent).
 FAMILIES = {
     "mentions": ("R-MEN-", "R-DJR-DROPS-ML"),
-    "warnings": ("R-WARN-",),
+    "warnings": ("R-WARN-MISSING",),
     "ingredients": ("R-ING-ACTIVE", "R-ING-MANY"),
     "doses": ("R-DOSE-HIGHER", "R-DJR-HIGHER"),
     "identity": ("R-ID-",),

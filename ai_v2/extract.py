@@ -73,12 +73,14 @@ async def ocr_rotated(client: LLMClient, doc: LabelDocument) -> str:
     (common for the French block of multilingual labels) is invisible to upright OCR.
 
     Only called when a mandatory statement looks absent, before concluding that it is.
+    Read in high-resolution tiles: on a wrap-around label the rotated French block is small print,
+    unreadable on a 2000 px page (real case: an upside-down multilingual back panel).
     """
-    jobs = [
-        client.ocr_image(doc.page_data_url(i, max_side=2000, rotation=rot), f"{doc.sha256}:p{i}:r{rot}")
-        for i in range(len(doc.pages))
-        for rot in (90, 180, 270)
-    ]
+    jobs = []
+    for i in range(len(doc.pages)):
+        for rot in (90, 180, 270):
+            tiles = await asyncio.to_thread(doc.ocr_tiles, i, 2, 4000, 0.08, rot)
+            jobs += [client.ocr_image(t, f"{doc.sha256}:p{i}:r{rot}:tile{k}:v1") for k, t in enumerate(tiles)]
     return "\n".join(await asyncio.gather(*jobs))
 
 

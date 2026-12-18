@@ -15,8 +15,10 @@ prompt (prompts/agent_verify.md).
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import operator
+import re
 
 import numpy as np
 from rapidfuzz import fuzz
@@ -88,11 +90,19 @@ TOOLS = [
     _fn(
         "voir_page",
         "Affiche l'image d'une page d'étiquette, entière ou zoomée sur une zone, éventuellement tournée "
-        "(texte imprimé de travers ou à l'envers), pour lire les petits caractères.",
+        "(texte imprimé de travers ou à l'envers), pour lire les petits caractères. Fichiers et pages "
+        "sont numérotés à partir de 0 (première page : page 0).",
         {
             "fichier": {"type": "integer"},
             "page": {"type": "integer"},
             "zone": {"type": "string", "enum": list(ZONES)},
+            "cadre": {
+                "type": "array",
+                "items": {"type": "number"},
+                "description": "Zoom précis, prioritaire sur `zone` : [x0, y0, x1, y1] en fractions de la page "
+                "(0 à 1), par exemple [0.65, 0.3, 0.85, 0.55] pour un tableau. Plus le cadre est petit, plus "
+                "l'image est détaillée : utilise-le pour lire un tableau de composition ou des petits caractères.",
+            },
             "rotation": {"type": "integer", "enum": [0, 90, 180, 270]},
         },
         ["fichier", "page"],
@@ -100,7 +110,7 @@ TOOLS = [
     # OCR text of a page (+ rotated OCR text)
     _fn(
         "transcription",
-        "Renvoie la transcription OCR d'une page d'étiquette.",
+        "Renvoie la transcription OCR d'une page d'étiquette (pages numérotées à partir de 0).",
         {"fichier": {"type": "integer"}, "page": {"type": "integer"}},
         ["fichier", "page"],
     ),
@@ -188,6 +198,48 @@ TOOLS = [
 ]
 
 
+# Start of the tool result when the agent asks for a page that does not exist. It is also how
+# `verify` tells a successful `voir_page` (the agent saw the image) from a failed one.
+NO_PAGE = "Fichier ou page inexistant."
+
+
+def _page_index(pg: int, n_pages: int) -> int | None:
+    """Page index the agent meant, or None. Pages are 0-based, but the model often counts from 1:
+    `page == n_pages` can only be a 1-based number (real case: every call on a one-page label was
+    `page: 1`, the agent never saw the label and "confirmed" it was illegible)."""
+    if 0 <= pg < n_pages:
+        return pg
+    if pg == n_pages and pg >= 1:
+        return pg - 1
+    return None
+
+
+NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
+
+
+def _numbers(text: str) -> set[float]:
+    """The numbers written in a label quote ("0,3 g" -> {0.3})."""
+    return {float(n.replace(",", ".")) for n in NUMBER.findall(text or "")}
+
+
+def _frame(v) -> tuple[float, float, float, float] | None:
+    """A valid zoom frame [x0, y0, x1, y1] (fractions of the page), or None."""
+    try:
+        x0, y0, x1, y1 = (min(max(float(a), 0.0), 1.0) for a in v)
+    except (TypeError, ValueError):
+        return None
+    if x1 - x0 < 0.02 or y1 - y0 < 0.02:
+        return None
+    return x0, y0, x1, y1
+
+
+def _files_help(docs) -> str:
+    """Valid file and page numbers, so the agent can correct its call."""
+    return " Numéros valides : " + "; ".join(
+        f"fichier {i} : pages 0 à {len(d.pages) - 1}" for i, d in enumerate(docs)
+    ) + "."
+
+
 class Doctrine:
     """RAG over instructor comments, so the agent can see how similar cases were handled.
 
@@ -244,19 +296,24 @@ class VerificationAgent:
         ref = self.ref
         if name == "voir_page":
             fi, pg = int(args.get("fichier", 0)), int(args.get("page", 0))
-            if fi >= len(docs) or pg >= len(docs[fi].pages):
-                return "Fichier ou page inexistant.", []
-            zone = ZONES.get(args.get("zone") or "tout")
+            if not 0 <= fi < len(docs):
+                return NO_PAGE + _files_help(docs), []
+            pg = _page_index(pg, len(docs[fi].pages))
+            if pg is None:
+                return NO_PAGE + _files_help(docs), []
+            zone = _frame(args.get("cadre")) or ZONES.get(args.get("zone") or "tout")
             rot = int(args.get("rotation") or 0) % 360
+            url = await asyncio.to_thread(docs[fi].page_data_url, pg, zone, 1600, rot)
+            where = f"cadre {list(zone)}" if args.get("cadre") and zone else f"zone {args.get('zone') or 'tout'}"
             # Tool results cannot carry images: the image is sent in the next user message.
-            return (
-                f"Image du fichier {fi}, page {pg}, zone {args.get('zone') or 'tout'}, rotation {rot}° : "
-                "voir le message suivant."
-            ), [docs[fi].page_data_url(pg, crop=zone, max_side=1600, rotation=rot)]
+            return f"Image du fichier {fi}, page {pg}, {where}, rotation {rot}° : voir le message suivant.", [url]
         if name == "transcription":
             fi, pg = int(args.get("fichier", 0)), int(args.get("page", 0))
-            if fi >= len(label.files) or pg >= len(label.files[fi].ocr_pages):
-                return "Fichier ou page inexistant.", []
+            if not 0 <= fi < len(label.files):
+                return NO_PAGE + _files_help(docs), []
+            pg = _page_index(pg, len(label.files[fi].ocr_pages))
+            if pg is None:
+                return NO_PAGE + _files_help(docs), []
             extra = (
                 ("\n\n=== Texte lu sur les pages tournées ===\n" + label.extra_text[:6000]) if label.extra_text else ""
             )
@@ -319,18 +376,39 @@ class VerificationAgent:
     # Findings that assert an ABSENCE (nothing to quote): confirming them requires having looked at the label.
     ABSENCE_CODES = ("R-MEN-", "R-WARN-", "R-DOC-NO-FRENCH", "R-DOC-NOT-LABEL", "R-DOC-ILLEGIBLE", "R-ID-")
 
+    # Findings that rest on a quantity read on the label.
+    QUANTITY_CODES = ("R-DOSE-", "R-DJR-HIGHER", "R-ART-BYPASS")
+    # Findings about the readability of the whole label: confirming them requires zooming.
+    ZOOM_CODES = ("R-DOC-ILLEGIBLE", "R-DOC-NO-FRENCH")
+
     def _confirmation_supported(
-        self, f: Finding, quote: str | None, label: MergedLabel, looked: bool
+        self, f: Finding, quote: str | None, label: MergedLabel, looked: bool, zoomed: bool = False
     ) -> tuple[bool, str]:
         """Is the agent's "confirmed" verdict backed by proof? Returns (supported, reason if not).
 
         - absence finding: the agent must have looked at the label image (`voir_page`);
         - presence finding: its quote must exist in the label text AND name the element at stake.
         """
+        if f.code.startswith(self.ZOOM_CODES) and not zoomed:
+            # "illegible" / "no French" from a whole-page view: the small print was never really looked at
+            # (real cases: a printer's proof with a full French section, a French block printed upside down)
+            return False, "illegibility / no French confirmed without zooming on the label"
         if f.code.startswith(self.ABSENCE_CODES):
             return (True, "") if looked else (False, "absence confirmed without looking at the label")
+        # A quantity read in a table can only be confirmed after zooming on it: the quote is checked
+        # against the OCR text, which may hold the very misreading under verification (real case:
+        # "0,1 g" read "0,3 g" by the OCR, then "confirmed" from a whole-page view).
+        if f.code.startswith(self.QUANTITY_CODES) and not zoomed:
+            return False, "quantity confirmed without zooming on the label"
         if not quote or quote_in_text(quote, label.text) < 80:
             return False, "quote not found in the label"
+        # The quantity the agent read must be the one the finding is about. Real case: the agent read
+        # "L-Tryptophane 0,1 g" on the image (= the declared value), yet "confirmed" a finding built
+        # on the OCR misreading "0,3 g".
+        if f.code.startswith(self.QUANTITY_CODES):
+            claimed = {n for e in f.evidence if e.quote for n in _numbers(e.quote)}
+            if claimed and not (claimed & _numbers(quote)):
+                return False, "the quantity quoted is not the one in the finding"
         names = []
         for uid in f.refs:
             el = self.ref.get(uid)
@@ -338,6 +416,12 @@ class VerificationAgent:
                 names += [el.name.split("(")[0]] + el.synonyms[:6]
         if names and max(fuzz.partial_ratio(normalise(n), normalise(quote)) for n in names if normalise(n)) < 80:
             return False, "the quote does not mention the element at stake"
+        # Without a reference-data element (e.g. a "new ingredient"), the quote must be about the
+        # finding's own evidence. Real case: the agent refuted the cause of an article bypass (a
+        # declared plant), then "confirmed" the bypass for another line of the label.
+        ev_quotes = [normalise(e.quote) for e in f.evidence if e.quote]
+        if not names and ev_quotes and max(fuzz.partial_ratio(q, normalise(quote)) for q in ev_quotes) < 80:
+            return False, "the quote is not about the finding's evidence"
         return True, ""
 
     async def verify(
@@ -419,9 +503,11 @@ class VerificationAgent:
                         output = AgentOutput.model_validate(
                             {"verdicts": args.get("verdicts", []), "new_findings": args.get("new_findings", [])}
                         )
-                    except Exception:  # noqa: BLE001
+                        result = "ok"
+                    except Exception as e:  # noqa: BLE001 - tell the agent, so it can send a valid verdict
                         output = None
-                    messages.append({"role": "tool", "tool_call_id": c["id"], "name": name, "content": "ok"})
+                        result = f"Verdict invalide, renvoie-le corrigé : {str(e)[:300]}"
+                    messages.append({"role": "tool", "tool_call_id": c["id"], "name": name, "content": result})
                     transcript.append({"tool": name, "args": args})
                     continue
                 result, imgs = await self._tool(name, args, decl, docs, label)
@@ -440,7 +526,16 @@ class VerificationAgent:
                 )
         by_id = {f.id: f for f in findings}
         applied = []
-        looked = any(t["tool"] == "voir_page" for t in transcript)
+        # The agent "looked" only if `voir_page` actually returned an image (not a page error)
+        looked = any(
+            t["tool"] == "voir_page" and not str(t.get("result", "")).startswith(NO_PAGE) for t in transcript
+        )
+        zoomed = any(
+            t["tool"] == "voir_page"
+            and not str(t.get("result", "")).startswith(NO_PAGE)
+            and (_frame((t.get("args") or {}).get("cadre")) or (t.get("args") or {}).get("zone") not in (None, "tout"))
+            for t in transcript
+        )
         for v in output.verdicts if output else []:
             f = by_id.get(v.finding_id)
             if f is None:
@@ -450,7 +545,7 @@ class VerificationAgent:
             #  - PRESENCE finding: its quote must exist in the label and name the element at stake;
             #  - ABSENCE finding: the agent must have looked at the label image.
             if v.verdict == "confirmed":
-                ok, why = self._confirmation_supported(f, v.quote, label, looked)
+                ok, why = self._confirmation_supported(f, v.quote, label, looked, zoomed)
                 if not ok:
                     v = v.model_copy(
                         update={
