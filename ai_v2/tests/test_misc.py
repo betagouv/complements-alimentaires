@@ -1,9 +1,11 @@
-"""Units, quote grounding, strict schemas, cache and safe calculator."""
+"""Units, quote grounding, strict schemas, cache, safe calculator and metrics."""
 
 import pytest
 
 from ai_v2.agent import safe_calc
 from ai_v2.cache import Cache
+from ai_v2.eval.gold_v1 import GoldEntry
+from ai_v2.eval.metrics import evaluate
 from ai_v2.llm import strict_schema
 from ai_v2.schemas import LabelExtraction
 from ai_v2.text import e_numbers, quote_in_text
@@ -59,3 +61,18 @@ def test_safe_calc_is_sandboxed():
     assert safe_calc("500*0.95*2") == 950
     with pytest.raises(ValueError):
         safe_calc("__import__('os').system('dir')")
+
+
+def test_metrics_count_true_positives():
+    # regression test for the bug of the legacy ai/scripts/testing.py: a correctly blocked fraud MUST count as a TP
+    gold = [
+        GoldEntry(key="a", split="positive", snapshot_id=1, declaration_id=1, expected_block=True),
+        GoldEntry(key="b", split="negative", snapshot_id=2, declaration_id=2, expected_block=False),
+    ]
+    res = {
+        "a": {"decision": {"decision": "BLOCK", "risk_score": 0.99, "reason_codes": ["R-ART-BYPASS"]}, "findings": []},
+        "b": {"decision": {"decision": "PASS", "risk_score": 0.1, "reason_codes": []}, "findings": []},
+    }
+    m = evaluate(gold, res)["end_to_end"]
+    assert (m["tp"], m["fp"], m["fn"], m["tn"]) == (1, 0, 0, 1)
+    assert m["precision"] == 1.0 and m["recall"] == 1.0
