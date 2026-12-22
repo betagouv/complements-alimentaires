@@ -48,6 +48,47 @@ def test_nrv_consistency_catches_misread_nutrient():
     assert nrv_consistent("curcumine", 95, "mg", 10) is None
 
 
+def test_agent_confirmation_must_be_supported():
+    from ai_v2.agent import VerificationAgent
+    from ai_v2.extract import MergedLabel
+
+    from .factories import refdata
+
+    agent = object.__new__(VerificationAgent)  # no client needed for _confirmation_supported
+    agent.ref = refdata()
+    label = MergedLabel(files=[], extra_text="Magnésium / Magnesium 56.26 mg (15% AR). Zinc 10 mg.")
+    f = Finding(
+        id="F1",
+        code="R-DOSE-OVERMAX-HIDDEN",
+        severity=Severity.BLOCKING,
+        fraud_type=FraudType.dose_underdeclared,
+        confidence=0.9,
+        title="t",
+        detail="d",
+        refs=["substance:10"],
+    )  # zinc
+    assert agent._confirmation_supported(f, "Zinc 10 mg", label, looked=True, zoomed=True)[0]
+    # a quantity confirmed from a whole-page view (no zoom) is not supported
+    assert not agent._confirmation_supported(f, "Zinc 10 mg", label, looked=True, zoomed=False)[0]
+    assert not agent._confirmation_supported(
+        f, "Magnésium / Magnesium 56.26 mg", label, looked=True, zoomed=True
+    )[0]  # another element
+    assert not agent._confirmation_supported(f, "Zinc 25 mg par gélule", label, looked=True, zoomed=True)[
+        0
+    ]  # made-up quote
+    m = Finding(
+        id="F2",
+        code="R-MEN-warning_children",
+        severity=Severity.MAJOR,
+        fraud_type=FraudType.label_noncompliance,
+        confidence=0.9,
+        title="t",
+        detail="d",
+    )
+    assert not agent._confirmation_supported(m, None, label, looked=False)[0]
+    assert agent._confirmation_supported(m, None, label, looked=True)[0]
+
+
 def test_warning_keywords_double_check():
     from ai_v2.rules import warning_keywords_present
 
