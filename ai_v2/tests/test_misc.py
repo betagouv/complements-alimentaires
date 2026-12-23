@@ -1,5 +1,8 @@
-"""Units, quote grounding, strict schemas and cache."""
+"""Units, quote grounding, strict schemas, cache and safe calculator."""
 
+import pytest
+
+from ai_v2.agent import safe_calc
 from ai_v2.cache import Cache
 from ai_v2.llm import strict_schema
 from ai_v2.schemas import LabelExtraction
@@ -50,3 +53,9 @@ def test_cache_roundtrip(tmp_path):
     c.set(k, {"a": 1})
     assert c.get(k) == {"a": 1}
     assert c.key("extract", file="abc", prompt="p2") != k  # changing the prompt invalidates the cache
+
+
+def test_safe_calc_is_sandboxed():
+    assert safe_calc("500*0.95*2") == 950
+    with pytest.raises(ValueError):
+        safe_calc("__import__('os').system('dir')")
