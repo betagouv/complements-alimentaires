@@ -108,4 +108,4 @@ repos:
     repo: https://github.com/pre-commit/mirrors-eslint
     rev: v10.13.0
 default_language_version:
-  node: system
+  node: lts

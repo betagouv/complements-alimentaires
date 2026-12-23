@@ -59,7 +59,7 @@
 <script setup>
 import { computed, ref } from "vue"
 import FormWrapper from "@/components/FormWrapper"
-import { firstErrorMsg, errorRequiredField } from "@/utils/forms"
+import { firstErrorMsg, errorRequiredField, removeSpaces } from "@/utils/forms"
 import { useVuelidate } from "@vuelidate/core"
 import { headers } from "@/utils/data-fetching"
 import { useFetch } from "@/utils/data-fetching"
@@ -148,9 +148,6 @@ const submitIdentifier = async () => {
     }
   }
 }
-
-// Outil pour permettre un copier coller sans erreur d'un numéro d'identification
-const removeSpaces = (event) => (event.target.value = event.target.value.replace(/\s/g, ""))
 
 const contactEmail = import.meta.env.VITE_CONTACT_EMAIL
 </script>
