@@ -3,10 +3,18 @@
     <div class="flex justify-between">
       <SectionTitle :title="company.socialName" icon="ri-home-4-line" headerTag="h1" />
       <div v-if="!isEditing">
-        <DsfrButton @click="isEditing = true" label="Modifier les informations" icon="ri-edit-line" size="sm" />
+        <DsfrButton @click="isEditing = 'otherData'" label="Modifier les informations" icon="ri-edit-line" size="sm" />
+        <DsfrButton
+          @click="isEditing = 'id'"
+          label="Modifier le SIRET"
+          icon="ri-edit-line"
+          size="sm"
+          class="fr-btn--secondary ml-2"
+          v-if="company.siret"
+        />
       </div>
     </div>
-    <div v-if="isEditing">
+    <div v-if="isEditing === 'otherData'">
       <CompanyForm
         @responseReady="handleResponse"
         @editCancelled="isEditing = false"
@@ -15,6 +23,20 @@
         method="put"
         showCancelButton
       />
+    </div>
+    <div v-else-if="isEditing === 'id'">
+      <p>
+        Vous pouvez modifier le SIRET si le SIREN reste le même et si le SIRET n'est pas associé à une entreprise dans
+        Compl'Alim déjà.
+      </p>
+      <p>
+        Si ce n'est pas le cas, contactez-nous à l'adresse suivante avec l'ancien SIRET, le nouveau, et la liste de
+        déclarations à transférer :
+        <a :href="`mailto:${contactEmail}`">
+          {{ contactEmail }}
+        </a>
+      </p>
+      <CompanyIdentifierField :company="company" @responseReady="handleResponse" @editCancelled="isEditing = false" />
     </div>
     <div v-else class="flex flex-col gap-y-10">
       <TabularDataDisplayer title="Informations administratives de l'entreprise" :dataLines="AdminInfoLines" />
@@ -35,6 +57,7 @@ import useToaster from "@/composables/use-toaster"
 import SectionTitle from "@/components/SectionTitle"
 import CompanyForm from "@/components/CompanyForm"
 import TabularDataDisplayer from "@/components/TabularDataDisplayer"
+import CompanyIdentifierField from "@/components/CompanyIdentifierField"
 import { setDocumentTitle } from "@/utils/document"
 
 const route = useRoute()
@@ -112,4 +135,6 @@ const handleResponse = (data) => {
     window.scrollTo(0, 0)
   }
 }
+
+const contactEmail = import.meta.env.VITE_CONTACT_EMAIL
 </script>

@@ -56,3 +56,16 @@ export const toOptions = (list) => {
   options.unshift({ value: "", text: "Tout afficher" })
   return options
 }
+
+// Outil pour permettre un copier coller sans erreur d'un numéro d'identification
+export const removeSpaces = (event) => (event.target.value = event.target.value.replace(/\s/g, ""))
+
+const startsWith = (initialSiret) => (value) => value.startsWith(initialSiret.slice(0, 9))
+
+export const errorSiren = (initialSiret) => {
+  return {
+    required: REQUIRED,
+    // TODO: consider adding params to show the SIREN again
+    identifier: helpers.withMessage(({ $params, $model }) => "Le SIREN doit être le même", startsWith(initialSiret)),
+  }
+}
