@@ -22,10 +22,11 @@ import re
 
 import numpy as np
 from rapidfuzz import fuzz
+from unidecode import unidecode
 
 from .article import CompItem, CompSubstance, composition_from_declaration, compute_article
 from .config import Settings, prompt_text
-from .db import fetchall
+from .db import fetchall, run_db
 from .declarations import DeclarationDTO
 from .documents import LabelDocument
 from .extract import MergedLabel
@@ -34,7 +35,7 @@ from .refdata import KIND_FR, RefData
 from .resolve import STATUS_FR, Resolver
 from .schemas import AgentOutput, Finding, Severity
 from .text import normalise, quote_in_text
-from .units import convert
+from .units import MASS_UG, canonical_unit, convert
 
 # Zones the agent can zoom on with `voir_page`: (x0, y0, x1, y1) as fractions of the page.
 ZONES = {
@@ -198,8 +199,11 @@ TOOLS = [
 ]
 
 
-# Start of the tool result when the agent asks for a page that does not exist. It is also how
-# `verify` tells a successful `voir_page` (the agent saw the image) from a failed one.
+# Raised by a tool called with invalid arguments. One bad call used to lose the whole verification.
+# API and database failures are not in the list: they must reach the pipeline (ERROR to replay).
+BAD_ARGUMENTS = (TypeError, ValueError, LookupError, AttributeError, ArithmeticError)
+
+# Start of the tool result when the agent asks for a page that does not exist.
 NO_PAGE = "Fichier ou page inexistant."
 
 
@@ -214,12 +218,46 @@ def _page_index(pg: int, n_pages: int) -> int | None:
     return None
 
 
-NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
+# A number that is not part of a name ("B6", "Q10", "E330") nor a percentage. "1 000" is one number.
+NUMBER = re.compile(r"(?<![a-z\d.,])(?:\d{1,3}(?: \d{3})+(?!\d)|\d+)(?:[.,]\d+)?(?![\d.,]*\d)(?!\s*%)")
+QUANTITY = re.compile(
+    NUMBER.pattern + r"\s*((?:(?:milliards?|millions?)\s*(?:de\s+|d')?)?(?:kg|mg|ug|mcg|ng|g|ml|cl|l|ui|iu|ufc|cfu))\b"
+)
 
 
-def _numbers(text: str) -> set[float]:
-    """The numbers written in a label quote ("0,3 g" -> {0.3})."""
-    return {float(n.replace(",", ".")) for n in NUMBER.findall(text or "")}
+def _plain(text: str | None) -> str:
+    # µ and μ are two characters; unidecode turns the second one into "m" (µg would become mg)
+    return " ".join(unidecode(re.sub("[µμ]", "u", text or "")).lower().split())
+
+
+def _to_float(number: str) -> float:
+    return float(number.replace(" ", "").replace(",", "."))
+
+
+def _numbers(text: str | None) -> set[float]:
+    """The numbers written in a label text, names and percentages excluded: "Vitamine B6 1,4 mg
+    (100 %)" -> {1.4}. The 6 of "B6" used to make any quote about vitamin B6 match."""
+    return {_to_float(m.group(0)) for m in NUMBER.finditer(_plain(text))}
+
+
+def _quantities(text: str | None) -> dict[tuple[str, float], float]:
+    """The quantities of a quote, {(unit, value): number as written}. Masses are compared in µg, so
+    that "0,1 g" equals "100 mg". Without any unit, the bare numbers are returned."""
+    out = {}
+    for m in QUANTITY.finditer(_plain(text)):
+        number = _to_float(re.match(NUMBER, m.group(0)).group(0))
+        unit, mult = canonical_unit(m.group(1))
+        is_mass = unit in MASS_UG
+        out[("ug" if is_mass else unit, round(number * mult * (MASS_UG[unit] if is_mass else 1), 6))] = number
+    return out or {("", n): n for n in _numbers(text)}
+
+
+def _shared_quantities(claimed: dict, quoted: dict) -> list[float]:
+    """Numbers (as written in the quote) of the quantities found on both sides. When one side has no
+    unit (table cell), only the numbers are compared."""
+    if {u for u, _ in claimed} == {""} or {u for u, _ in quoted} == {""}:
+        return [n for n in quoted.values() if n in claimed.values()]
+    return [n for q, n in quoted.items() if q in claimed]
 
 
 # The API refuses a request holding more than 8 images: the whole verification was then lost
@@ -257,9 +295,11 @@ def _frame(v) -> tuple[float, float, float, float] | None:
 
 def _files_help(docs) -> str:
     """Valid file and page numbers, so the agent can correct its call."""
-    return " Numéros valides : " + "; ".join(
-        f"fichier {i} : pages 0 à {len(d.pages) - 1}" for i, d in enumerate(docs)
-    ) + "."
+    return (
+        " Numéros valides : "
+        + "; ".join(f"fichier {i} : pages 0 à {len(d.pages) - 1}" for i, d in enumerate(docs))
+        + "."
+    )
 
 
 class Doctrine:
@@ -273,12 +313,18 @@ class Doctrine:
         self.settings, self.client, self.exclude, self.size = settings, client, exclude_declarations, size
         self.texts: list[str] | None = None
         self.vectors = None
+        self._lock = asyncio.Lock()
 
     async def ensure(self):
-        """Load and embed the comments once (lazily, on the first search)."""
-        if self.texts is not None:
-            return
-        rows = fetchall(
+        """Load and embed the comments once (lazily, on the first search). Declarations run
+        concurrently: the others wait for the first one instead of searching a half-loaded index."""
+        async with self._lock:
+            if self.vectors is None:
+                await self._load()
+
+    async def _load(self):
+        rows = await run_db(
+            fetchall,
             self.settings,
             """
             select s.declaration_id, left(regexp_replace(s.comment, '\\s+', ' ', 'g'), 700) c
@@ -431,9 +477,15 @@ class VerificationAgent:
         # "L-Tryptophane 0,1 g" on the image (= the declared value), yet "confirmed" a finding built
         # on the OCR misreading "0,3 g".
         if f.code.startswith(self.QUANTITY_CODES):
-            claimed = {n for e in f.evidence if e.quote for n in _numbers(e.quote)}
-            if claimed and not (claimed & _numbers(quote)):
+            claimed = {q: n for e in f.evidence if e.quote for q, n in _quantities(e.quote).items()}
+            quoted = _quantities(quote)
+            relevant = _shared_quantities(claimed, quoted) if claimed else list(quoted.values())
+            if claimed and not relevant:
                 return False, "the quantity quoted is not the one in the finding"
+            # The fuzzy search above tolerates OCR errors, hence a wrong digit: "Zinc 25 mg" was found in
+            # "Zinc 10 mg". The numbers themselves must be in the label text.
+            if not set(relevant) <= _numbers(label.text):
+                return False, "the quantity quoted is not in the label text"
         names = []
         for uid in f.refs:
             el = self.ref.get(uid)
@@ -524,6 +576,8 @@ class VerificationAgent:
                     args = json.loads(c["function"].get("arguments") or "{}")
                 except json.JSONDecodeError:
                     args = {}
+                if not isinstance(args, dict):
+                    args = {}
                 if name == "rendre_verdict":
                     try:
                         output = AgentOutput.model_validate(
@@ -536,9 +590,12 @@ class VerificationAgent:
                     messages.append({"role": "tool", "tool_call_id": c["id"], "name": name, "content": result})
                     transcript.append({"tool": name, "args": args})
                     continue
-                result, imgs = await self._tool(name, args, decl, docs, label)
+                try:
+                    result, imgs = await self._tool(name, args, decl, docs, label)
+                except BAD_ARGUMENTS as e:  # tell the agent, so it can correct its call
+                    result, imgs = f"Paramètres invalides : {type(e).__name__}: {str(e)[:200]}", []
                 images += imgs
-                transcript.append({"tool": name, "args": args, "result": result[:500]})
+                transcript.append({"tool": name, "args": args, "result": result[:500], "image": bool(imgs)})
                 messages.append({"role": "tool", "tool_call_id": c["id"], "name": name, "content": result})
             if output is not None:
                 break
@@ -553,13 +610,11 @@ class VerificationAgent:
         by_id = {f.id: f for f in findings}
         applied = []
         # The agent "looked" only if `voir_page` actually returned an image (not a page error)
-        looked = any(
-            t["tool"] == "voir_page" and not str(t.get("result", "")).startswith(NO_PAGE) for t in transcript
-        )
+        looked = any(t["tool"] == "voir_page" and t["image"] for t in transcript)
         zoomed = any(
             t["tool"] == "voir_page"
-            and not str(t.get("result", "")).startswith(NO_PAGE)
-            and (_frame((t.get("args") or {}).get("cadre")) or (t.get("args") or {}).get("zone") not in (None, "tout"))
+            and t["image"]
+            and (_frame(t["args"].get("cadre")) or t["args"].get("zone") not in (None, "tout"))
             for t in transcript
         )
         for v in output.verdicts if output else []:

@@ -1,5 +1,7 @@
 """Rules engine (rules.py) and decision (decision.py) on synthetic labels."""
 
+import pytest
+
 from ai_v2.config import Settings
 from ai_v2.decision import decide, risk_score
 from ai_v2.rules import (
@@ -8,9 +10,11 @@ from ai_v2.rules import (
     match_rows_to_declaration,
     rule_completeness,
     rule_counterfactual_article,
+    rule_daily_dose,
     rule_document,
     rule_doses,
     rule_mentions,
+    units_per_day,
 )
 from ai_v2.schemas import Basis, DocumentKind, Finding, FraudType, Severity
 
@@ -87,6 +91,21 @@ def test_hidden_overdose_per_unit_times_units_per_day():
     assert c.facts["counterfactual_article"] == "ART_18"
 
 
+@pytest.mark.parametrize("on_label, found", [(12, True), (10, False)])
+def test_label_dose_above_the_declared_one(on_label, found):
+    # both below the 15 mg maximum: under-declared, but not a hidden overdose
+    decl = declaration(
+        [item("ingredient", "ingredient:21", "gluconate de zinc", 70)], [computed("substance:10", "zinc", 10)]
+    )
+    lab = label(
+        [ingredient("gluconate de zinc")], [comp_row(f"Zinc {on_label} mg", "zinc", on_label, "mg")], units_per_day=1
+    )
+    c = ctx_for(decl, lab, [resolution("gluconate de zinc", "ingredient:21"), resolution("zinc", "substance:10")])
+    rule_doses(c)
+    assert ("R-DOSE-HIGHER" in codes(c)) is found
+    assert "R-DOSE-OVERMAX-HIDDEN" not in codes(c)
+
+
 def test_equivalence_rows_are_not_doses():
     decl = declaration([item("plant", "plant:1", "Curcuma longa L.", 500)])
     lab = label([ingredient("Curcuma")], [comp_row("Équivalent plante : 2 g", "Curcuma", 2, "g")])
@@ -140,6 +159,45 @@ def test_not_a_label_document():
     c = ctx_for(declaration([item("plant", "plant:1", "Curcuma longa L.")]), lab, [resolution("curcuma", "plant:1")])
     rule_document(c)
     assert "R-DOC-NOT-LABEL" in codes(c)
+
+
+@pytest.mark.parametrize(
+    "text, unit, expected",
+    [
+        ("10 gouttes, 3 fois par jour", "goutte", 30),
+        ("5 à 15 gouttes 1 à 3 fois par jour", "goutte", 45),
+        ("4 gouttes 4X /jour", "goutte", 16),
+        ("1 gélule de 500 mg par jour", "gelule", 1),
+        ("2 gélules par jour pendant 3 semaines", "gelule", 2),
+        ("une gélule matin et soir", "gelule", 2),
+        ("1 gélule le matin et 2 gélules le soir", "gelule", 3),
+        ("1 sachet dans 200 ml d'eau", "sachet", 1),
+        ("2 gélules par semaine", "gelule", None),
+        ("selon les besoins", "gelule", None),
+    ],
+)
+def test_declared_units_per_day(text, unit, expected):
+    assert units_per_day(text, unit) == expected
+
+
+def _daily_dose_codes(label_text, label_units, declared):
+    lab = label([ingredient("curcuma")], text=f"Curcuma. {label_text}. Produit Test", units_per_day=label_units)
+    lab.files[0].extraction.daily_dose.text = label_text
+    decl = declaration([item("plant", "plant:1", "Curcuma longa L.")], dose=declared)
+    c = ctx_for(decl, lab, [resolution("curcuma", "plant:1")])
+    rule_daily_dose(c)
+    return codes(c)
+
+
+def test_same_dose_per_intake_is_not_a_higher_dose():
+    # real case: the declared "10 gouttes, 3 fois par jour" was read as 10 per day, the label as 30
+    assert not _daily_dose_codes("10 gouttes, 3 fois par jour", 30, "10 gouttes, 3 fois par jour")
+
+
+def test_higher_daily_dose_is_found_despite_a_mass_in_the_declaration():
+    # "500" used to be taken for the declared number of units, which hid the difference
+    assert "R-DJR-HIGHER" in _daily_dose_codes("3 gélules par jour", 3, "1 gélule de 500 mg par jour")
+    assert not _daily_dose_codes("1 gélule par jour", 1, "2 gélules par jour")
 
 
 def _finding(sev, conf, grounded=True, verified=None):
