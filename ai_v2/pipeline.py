@@ -126,8 +126,10 @@ class Pipeline:
                 return None
 
         loaded = [x for x in await asyncio.gather(*(load_one(a) for a in labels)) if x]
-        if labels and not loaded and any(e.get("kind") == "technical" for e in out["file_errors"]):
-            raise RuntimeError("label files not processed for a technical reason: replay, no decision")
+        # One unread file is enough: with the front of the label only, the statements printed on the
+        # back look absent, and the declaration would be blocked because of a technical failure.
+        if any(e["kind"] == "technical" for e in out["file_errors"]):
+            raise RuntimeError("label file not processed for a technical reason: replay, no decision")
         docs = [d for d, _ in loaded]
         label = MergedLabel(files=[fe for _, fe in loaded])
         # Before concluding that a mandatory statement is absent, re-read the rotated pages
@@ -251,12 +253,9 @@ class Pipeline:
         # ---------------- stage 5: verification by the agent
         agent_info = {"ran": False}
         if s.agent_enabled and loaded:
-            try:
-                agent_info = await self.agent.verify(decl, docs, label, ctx.findings)
-            except BudgetExceeded:
-                raise
-            except Exception as e:  # noqa: BLE001 - without the agent, findings stay unverified
-                agent_info = {"ran": False, "error": f"{type(e).__name__}: {e}"}
+            # An exception here is a technical failure (API, database): ERROR to replay, like any other.
+            # Deciding on findings that should have been verified could block by mistake.
+            agent_info = await self.agent.verify(decl, docs, label, ctx.findings)
         out["agent"] = agent_info
 
         # ---------------- stage 6: decision + full trace

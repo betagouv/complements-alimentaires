@@ -184,7 +184,9 @@ class DocumentStore:
         chunks, size = [], 0
         async with self._http.stream("GET", url) as resp:
             if resp.status_code != 200:
-                raise DocumentError(f"download failed: HTTP {resp.status_code}")
+                # The storage failed, not the file: a technical error to replay, never a DocumentError
+                # (which can block the declaration).
+                raise RuntimeError(f"download failed: HTTP {resp.status_code}")
             async for chunk in resp.aiter_bytes():
                 size += len(chunk)
                 if size > self.settings.max_file_bytes:

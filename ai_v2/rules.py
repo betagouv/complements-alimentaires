@@ -29,6 +29,7 @@ import re
 from dataclasses import dataclass, field
 
 from rapidfuzz import fuzz
+from unidecode import unidecode
 
 from .article import (
     ART_15,
@@ -948,9 +949,39 @@ def rule_identity(ctx: Context) -> None:
 
 
 # =============================================================================== R-DJR
-def _max_number(text: str) -> float | None:
-    nums = [float(n.replace(",", ".")) for n in re.findall(r"\d+(?:[.,]\d+)?", text or "")]
-    return max(nums) if nums else None
+# Units a daily dose is counted in.
+DOSE_UNIT = r"(gelule|comprime|capsule|goutte|sachet|ampoule|ml|cuillere|pastille|gomme|stick|dose|mesure)"
+_NUM = r"(\d+(?:[.,]\d+)?)"
+_RANGE = rf"{_NUM}(?:\s*(?:a|-|/|ou|et)\s*{_NUM})?"  # "2", "1 à 2", "2-3"
+_TIMES = re.compile(rf"{_RANGE}\s*(?:fois|x|prises?)(?![a-z])")
+_MOMENTS = re.compile(r"\b(matin|midi|soir|coucher)\b")
+_NUMBER_WORDS = {"une": 1, "un": 1, "deux": 2, "trois": 3, "quatre": 4, "cinq": 5, "six": 6}
+
+
+def units_per_day(text: str | None, unit: str) -> float | None:
+    """Max number of `unit` (a DOSE_UNIT keyword) per DAY in a declared dose: quantity per intake x
+    intakes per day. "10 gouttes, 3 fois par jour" -> 30; "1 gélule de 500 mg" -> 1.
+
+    When the wording allows several readings, the highest one is returned, so that the label is only
+    reported when it exceeds all of them. None when the dose cannot be read as a number per day.
+    """
+    t = unidecode(text or "").lower()
+    if NOT_PER_DAY.search(re.sub(r"\b(pendant|durant)\b.*?\b(semaines?|mois)\b", " ", t)) or "toutes les" in t:
+        return None
+    for word, n in _NUMBER_WORDS.items():
+        t = re.sub(rf"\b{word}\b", str(n), t)
+    # The water a product is diluted in is not a dose: "1 sachet dans 200 ml d'eau"
+    t = re.sub(rf"\b(?:dans|avec)\b\D{{0,20}}{_NUM}\s*(?:ml|cl|l)\b", " ", t)
+    amounts = [
+        max(float(n.replace(",", ".")) for n in m if n)
+        for m in re.findall(rf"{_RANGE}\s*(?:[a-z]+\s+)?{unit}(?:e?s)?\b", t)
+    ]
+    if not amounts:
+        return None
+    times = [float(n.replace(",", ".")) for m in _TIMES.findall(t) for n in m if n]
+    # "1 gélule matin et soir" is 2 per day; with several amounts ("1 le matin, 2 le soir") they add up
+    moments = len(set(_MOMENTS.findall(t))) if len(amounts) == 1 else 1
+    return sum(amounts) * max(times + [moments, 1])
 
 
 def rule_daily_dose(ctx: Context) -> None:
@@ -958,14 +989,15 @@ def rule_daily_dose(ctx: Context) -> None:
     every declared per-day quantity is under-estimated."""
     label_upd = label_units_per_day_max(ctx)
     label_text = ctx.label.first(lambda e: e.daily_dose.text)
-    declared = _max_number(ctx.decl.daily_recommended_dose)
-    if not label_upd or not declared or not label_text:
+    if not label_upd or not label_text:
         return
     # Only compare doses expressed in comparable units (same unit keyword on both sides)
-    unit_words = r"(gelule|comprime|capsule|goutte|sachet|ampoule|ml|cuillere|pastille|gomme|stick|dose|mesure)"
-    lu = re.search(unit_words, normalise(label_text))
-    du = re.search(unit_words, normalise(ctx.decl.daily_recommended_dose))
+    lu = re.search(DOSE_UNIT, normalise(label_text))
+    du = re.search(DOSE_UNIT, normalise(ctx.decl.daily_recommended_dose))
     if not lu or not du or lu.group(1) != du.group(1):
+        return
+    declared = units_per_day(ctx.decl.daily_recommended_dose, du.group(1))
+    if declared is None:
         return
     if abs(label_upd - declared) > 1e-6 and label_upd > declared:
         page = ctx.label.first(lambda e: e.daily_dose.page) or 0
