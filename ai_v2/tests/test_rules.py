@@ -91,6 +91,21 @@ def test_hidden_overdose_per_unit_times_units_per_day():
     assert c.facts["counterfactual_article"] == "ART_18"
 
 
+@pytest.mark.parametrize("on_label, found", [(12, True), (10, False)])
+def test_label_dose_above_the_declared_one(on_label, found):
+    # both below the 15 mg maximum: under-declared, but not a hidden overdose
+    decl = declaration(
+        [item("ingredient", "ingredient:21", "gluconate de zinc", 70)], [computed("substance:10", "zinc", 10)]
+    )
+    lab = label(
+        [ingredient("gluconate de zinc")], [comp_row(f"Zinc {on_label} mg", "zinc", on_label, "mg")], units_per_day=1
+    )
+    c = ctx_for(decl, lab, [resolution("gluconate de zinc", "ingredient:21"), resolution("zinc", "substance:10")])
+    rule_doses(c)
+    assert ("R-DOSE-HIGHER" in codes(c)) is found
+    assert "R-DOSE-OVERMAX-HIDDEN" not in codes(c)
+
+
 def test_equivalence_rows_are_not_doses():
     decl = declaration([item("plant", "plant:1", "Curcuma longa L.", 500)])
     lab = label([ingredient("Curcuma")], [comp_row("Équivalent plante : 2 g", "Curcuma", 2, "g")])
