@@ -6,8 +6,8 @@ async-timeout==5.0.1
 autopep8==2.3.2
 billiard==4.2.4
 bleach==6.4.0
-boto3==1.42.92
-botocore==1.42.97
+boto3==1.45.6
+botocore==1.45.6
 build==1.5.0
 celery==5.6.3
 certifi==2026.10.19
@@ -105,7 +105,7 @@ requests==2.34.2
 requests-mock==1.12.1
 rlPyCairo==0.4.0
 ruff==0.15.12
-s3transfer==0.16.0
+s3transfer==0.19.0
 sentry-sdk==2.68.0
 sib-api-v3-sdk==7.6.0
 six==1.17.0
