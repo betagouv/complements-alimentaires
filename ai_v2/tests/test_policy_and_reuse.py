@@ -45,6 +45,14 @@ def test_unverified_findings_do_not_block_by_accumulation():
     assert decide(pile("confirmed"), s, "p", {}).decision == "BLOCK"
 
 
+def test_confirmed_major_blocks_only_above_its_threshold():
+    s = Settings()
+    code = s.confirmed_major_codes[0]
+    below, above = s.confirmed_major_confidence - 0.01, s.confirmed_major_confidence + 0.01
+    assert decide([_f(code, Severity.MAJOR, below, "confirmed")], s, "p", {}).decision == "PASS"
+    assert decide([_f(code, Severity.MAJOR, above, "confirmed")], s, "p", {}).decision == "BLOCK"
+
+
 def test_confirmed_findings_still_block_by_accumulation():
     # none of these blocks on its own (not in the policy), but seven proven problems do together
     s = Settings()
