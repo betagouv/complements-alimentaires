@@ -30,6 +30,29 @@ def test_uncertain_findings_never_block():
     assert decide(fs, s, "p", {}).decision == "PASS"
 
 
+def test_unverified_findings_do_not_block_by_accumulation():
+    # real case: the agent ran out of turns, and findings nobody had checked added up above the threshold
+    s = Settings()
+
+    def pile(verified):
+        fs = [_f(f"R-MEN-{k}", Severity.MAJOR, 0.85, verified, i) for i, k in enumerate("abcd")]
+        fs.append(_f("R-MEN-FAKE", Severity.BLOCKING, 0.95, verified, 9))
+        for f in fs:
+            f.grounded = False  # absences: nothing to quote
+        return fs
+
+    assert decide(pile(None), s, "p", {}).decision == "PASS"
+    assert decide(pile("confirmed"), s, "p", {}).decision == "BLOCK"
+
+
+def test_confirmed_findings_still_block_by_accumulation():
+    # none of these blocks on its own (not in the policy), but seven proven problems do together
+    s = Settings()
+    fs = [_f(f"R-MEN-{k}", Severity.MAJOR, 0.99, "confirmed", i) for i, k in enumerate("abcdefg")]
+    d = decide(fs, s, "p", {})
+    assert d.decision == "BLOCK" and not d.blocking_findings
+
+
 def test_confirmed_major_blocks_only_if_in_policy():
     s = Settings()
     f = [_f("R-MEN-warning_children", Severity.MAJOR, 0.95, "confirmed")]
@@ -61,7 +84,7 @@ def test_warning_keywords_double_check():
         "Déconseillé aux personnes présentant une allergie alimentaire aux crustacés ou aux insectes.", label
     )
     assert warning_keywords_present(
-        "Déconseillé aux personnes diabétiques ou pré-diabétiques, asthmatiques ou traitées par " "anti-vitamine K.",
+        "Déconseillé aux personnes diabétiques ou pré-diabétiques, asthmatiques ou traitées par anti-vitamine K.",
         label,
     )
     assert not warning_keywords_present(
