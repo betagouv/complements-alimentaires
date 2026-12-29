@@ -16,6 +16,8 @@ from .schemas import Decision, Finding, Severity
 
 # Weight of each severity in the noisy-OR risk score.
 WEIGHTS = {Severity.BLOCKING: 0.9, Severity.MAJOR: 0.45, Severity.MINOR: 0.08, Severity.INFO: 0.02}
+# Factor applied to the weight of a BLOCKING or MAJOR finding that the agent did not confirm.
+UNCONFIRMED_WEIGHT = 0.3
 # French wording of the fraud types. Not used by the pipeline yet (meant for a summary line in the message).
 FRAUD_FR = {
     "fake_label": "étiquette non conforme ou ne correspondant pas au produit",
@@ -35,8 +37,11 @@ def risk_score(findings: list[Finding], prior: float = 0.0) -> float:
     for f in findings:
         if f.verified == "refuted":
             continue
-        # A finding the agent could not establish weighs little: we never block on what is uncertain
-        w = WEIGHTS[f.severity] * (0.3 if f.verified == "uncertain" else 1.0)
+        # A serious finding the agent did not confirm weighs little, whether it answered "uncertain"
+        # or never gave a verdict (more than 10 candidates, turns exhausted, agent disabled): an
+        # accumulation of findings nobody checked must not block.
+        serious = f.severity in (Severity.BLOCKING, Severity.MAJOR)
+        w = WEIGHTS[f.severity] * (UNCONFIRMED_WEIGHT if serious and f.verified != "confirmed" else 1.0)
         p *= 1.0 - w * f.confidence
     return round(1.0 - p, 4)
 
