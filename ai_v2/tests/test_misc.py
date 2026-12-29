@@ -1,6 +1,8 @@
-"""Units, quote grounding, cache."""
+"""Units, quote grounding, strict schemas and cache."""
 
 from ai_v2.cache import Cache
+from ai_v2.llm import strict_schema
+from ai_v2.schemas import LabelExtraction
 from ai_v2.text import e_numbers, quote_in_text
 from ai_v2.units import convert
 
@@ -19,6 +21,25 @@ def test_quote_grounding_tolerates_ocr_noise():
     assert quote_in_text("Extrait sec de racine de Rhodiola rossea", text) >= 85
     assert quote_in_text("Ginkgo biloba", text) < 70
     assert e_numbers("acide citrique (E 330), E160a") == ["E330", "E160a"]
+
+
+def test_strict_schema_is_self_contained():
+    sch = strict_schema(LabelExtraction)
+    raw = str(sch)
+    assert "$ref" not in raw and "$defs" not in raw
+
+    def walk(n):
+        if isinstance(n, dict):
+            if n.get("type") == "object" and "properties" in n:
+                assert n["additionalProperties"] is False
+                assert set(n["required"]) == set(n["properties"])
+            for v in n.values():
+                walk(v)
+        elif isinstance(n, list):
+            for v in n:
+                walk(v)
+
+    walk(sch)
 
 
 def test_cache_roundtrip(tmp_path):
