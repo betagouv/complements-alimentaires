@@ -4,7 +4,21 @@ Pipeline v2, meant to replace `ai/`. **The AI reads and matches, the code judges
 
 It targets the four frauds seen at declaration time: a fake label (missing mandatory statements, another product's label, a document that is not a label), far fewer ingredients declared than on the label, an undeclared active ingredient that would have taken the declaration out of article 15 auto-validation, and doses declared below what the label shows.
 
-**Results (run v5, gold set v1, 100 declarations)**: block precision 93 %, recall 51 % (after visual adjudication of 5 disputed cases). On the article 15 scope: 94 % / 47 %. About $0.044 and 21 s (median) per declaration.
+**Results (last run, v9, gold set v1, 100 declarations of which 80 with a known answer)**:
+
+| | Precision | Recall |
+|---|---|---|
+| Run v9, as executed | 92 % (24 of 26 blocks) | 47 % (24 of 51) |
+| Same run, current rules applied to the saved findings | 92 % (22 of 24) | 43 % (22 of 51) |
+| Same, article 15 only | 93 % (14 of 15) | 41 % (14 of 34) |
+
+The second line replays the v9 findings, without any model call, through the fixes made after the run (unverified findings no longer add up to a block, daily doses compared per day). No full run has been made since. Cost: about $0.08 per declaration without cache.
+
+How far to trust these figures:
+
+- **The settings were chosen on this same set** (thresholds, policy, prompts), so they are optimistic. There is no separate test set yet.
+- **5 disputed cases were re-judged by Claude** looking at the label, not by an instructor. Against the instructors' decisions alone, v9 gives 88 % / 46 %. A human still has to confirm them.
+- **On recent production declarations** (365 analysed, never used for tuning), 85 were blocked (23 %). These blocks and 5 others analysed separately were reviewed, by Claude and not by an instructor: 45 clearly justified, 33 for missing warnings only, 12 false positives (13 % of 90). The declarations let through were not reviewed.
 
 ![Architecture](docs/architecture.svg)
 
@@ -18,7 +32,7 @@ It targets the four frauds seen at declaration time: a fake label (missing manda
 | 3. Matching | `resolve.py` | Cascade: learned aliases → E-number / Latin binomial → exact name → fuzzy (trigram-like) + semantic (embeddings) candidates merged by RRF → a small model **picks one uid among 12 candidates** or NONE. The reference data is never sent whole. |
 | 4. Rules | `rules.py` | Deterministic. See the table below. |
 | 5. Verification | `agent.py` | Agent with typed **read-only** tools: zoom and rotation on the label, transcription, reference data search, element sheet, article recomputation, safe calculator, unit conversion, instructor doctrine (RAG). It **confirms or refutes** each serious finding before the decision. |
-| 6. Decision | `decision.py` | BLOCK if a BLOCKING finding is proven (grounded, or confirmed by the agent) and above the threshold, if a MAJOR finding of the policy is confirmed with proof, or if the cumulated risk score exceeds a threshold. The message to the declarant quotes the label. |
+| 6. Decision | `decision.py` | BLOCK if a BLOCKING finding is proven (grounded, or confirmed by the agent) and above the threshold, if a MAJOR finding of the policy is confirmed with proof, or if the cumulated risk score exceeds a threshold (a serious finding the agent did not confirm counts for 30 %). The message to the declarant quotes the label. |
 
 Orchestration is in `pipeline.py` (async: several declarations and several files in parallel), configuration in `config.py`, the model client in `llm/client.py` (rate limiter, retries, strict JSON schema, cache, cost tracking, budget guard).
 
@@ -45,10 +59,10 @@ Each one was added after a real false positive, checked against the label image 
 | **PDF text layer + OCR of rotated pages** (90/180/270°) before concluding that a statement is absent. | French statements printed upside down on multilingual labels. |
 | **An absence only blocks if the agent confirmed it** after looking at the label (`voir_page`, with zoom and rotation). | Same cases. |
 | **%NRV consistency** (INCO annex XIII): a quantity inconsistent with its %NRV cannot be used to block. | "Magnésium 56 mg (15 %)" read as "Manganèse 56 mg (150 %)". |
-| **The agent's confirmation must itself be proven**: its quote must exist on the label AND name the element at stake; otherwise the verdict becomes "uncertain". | The agent had "confirmed" the manganese. |
-| **An uncertain finding never blocks** (alone or cumulated). | A block caused by a pile of uncertain findings. |
+| **The agent's confirmation must itself be proven**: its quote must exist on the label, name the element at stake AND, for a dose, give the same quantity, itself present in the label text; otherwise the verdict becomes "uncertain". | The agent had "confirmed" the manganese. |
+| **A finding the agent did not confirm hardly counts in the risk score**, whether it was judged uncertain or never checked. | A block caused by a pile of findings nobody had confirmed. |
 | **Label reuse = image AND text nearly identical**, for different products. | A range of bud macerates sharing one graphic template. |
-| **Technical failure (network, API, database) = ERROR to replay**, never a block. Only an invalid file can lead to a finding. | A 16,280 px image refused by the OCR. |
+| **Technical failure (network, API, database) = ERROR to replay**, never a block, even if only one of the label files or the verification failed. Only an invalid file can lead to a finding. | A 16,280 px image refused by the OCR. |
 | **Keyword double-check** of warnings and statements in the label text before declaring them absent. | Warnings condensed in very small print. |
 
 ## Language convention
@@ -84,7 +98,7 @@ python -m ai_v2.cli runs                       # run history
 python -m pytest ai_v2/tests                   # offline tests (no network, no database)
 ```
 
-The tests are pytest tests. A `load_tests` hook in `ai_v2/__init__.py` keeps the whole package out of Django's test runner (`manage.py test`, used by the CI), because the app does not install this package's requirements.
+The tests are pytest tests. A `load_tests` hook in `ai_v2/__init__.py` keeps the whole package out of Django's test runner (`manage.py test`), because the app does not install this package's requirements. The CI runs them in their own job (`ai-v2-tests`).
 
 ## Where the results are
 

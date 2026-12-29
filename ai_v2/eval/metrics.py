@@ -24,8 +24,9 @@ CATEGORY_TO_CODES = {
     "label_other_product": ("R-ID", "R-ING-MASSIVE", "R-DOC"),
     "djr_or_galenic_inconsistency": ("R-DJR", "R-ID"),
     "claims": ("R-CLM",),
-    "other_label": ("R-",),
 }
+# Not measured: any finding at all would count as a detection
+UNMEASURED_CATEGORIES = {"not_label", "other_label"}
 
 
 def _prf(tp, fp, fn, tn) -> dict:
@@ -76,15 +77,19 @@ def evaluate(
         sum(1 for g in art15 if not g.expected_block and not blocked(g)),
     )
 
-    # Recall per category: blocked AND at least one finding of the right family
+    # Recall per category: a serious finding of the right family (MINOR and INFO findings are only
+    # hints that never block: counting them inflated the detection rate), and the file blocked
     per_cat: dict[str, dict] = {}
     for g in ok:
         if not g.expected_block or not g.structured:
             continue
-        codes = [f["code"] for f in results[g.key].get("findings", []) if f.get("verified") != "refuted"]
-        for cat in {i.category.value for i in g.structured.issues if i.category.value != "not_label"}:
-            prefixes = CATEGORY_TO_CODES.get(cat, ("R-",))
-            hit = any(c.startswith(prefixes) for c in codes)
+        codes = [
+            f["code"]
+            for f in results[g.key].get("findings", [])
+            if f.get("verified") != "refuted" and f["severity"] in ("BLOCKING", "MAJOR")
+        ]
+        for cat in {i.category.value for i in g.structured.issues} - UNMEASURED_CATEGORIES:
+            hit = any(c.startswith(CATEGORY_TO_CODES[cat]) for c in codes)
             d = per_cat.setdefault(cat, {"n": 0, "detected": 0, "detected_and_blocked": 0})
             d["n"] += 1
             d["detected"] += hit
